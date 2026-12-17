@@ -1,0 +1,116 @@
+# OMNIVISION CORE: build otomatis dari HP.
+# Cara pakai: unggah drop-XX-nama.zip ke root repo. Workflow ini membongkar zip,
+# meng-commit hasilnya, meng-compile APK, lalu menerbitkannya di tab Releases.
+name: Build OMNIVISION CORE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-main
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Ambil kode
+        uses: actions/checkout@v5
+
+      - name: Terapkan drop zip
+        run: |
+          shopt -s nullglob
+          zips=(drop-*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "Tidak ada drop zip, lanjut."
+            exit 0
+          fi
+          for z in "${zips[@]}"; do
+            echo "Menerapkan $z"
+            unzip -o -q "$z" -d .
+            rm -f "$z"
+          done
+          # Zip tidak boleh mengubah workflow (token tidak punya izin itu).
+          git checkout -- .github 2>/dev/null || true
+          git clean -fdq -- .github 2>/dev/null || true
+          git config user.name "omnivision-bot"
+          git config user.email "omnivision-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Terapkan ${zips[*]}"
+          git push origin HEAD:main
+
+      - name: Cek proyek
+        id: cek
+        run: |
+          if [ -f settings.gradle.kts ]; then
+            echo "ada=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ada=false" >> "$GITHUB_OUTPUT"
+            echo "Belum ada proyek di repo. Unggah drop-02-kamera.zip ke root repo, lalu build jalan otomatis." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Siapkan Java 17
+        if: steps.cek.outputs.ada == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Siapkan kunci tanda tangan tetap
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          if [ ! -f app/omnivision.keystore ]; then
+            keytool -genkeypair -keystore app/omnivision.keystore \
+              -storepass omnivision -keypass omnivision -alias omnivision \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=OmniVision Core, O=Hobi"
+            git config user.name "omnivision-bot"
+            git config user.email "omnivision-bot@users.noreply.github.com"
+            git add app/omnivision.keystore
+            git commit -m "Tambah kunci tanda tangan tetap (kunci tes, bukan rahasia)"
+            git push origin HEAD:main
+          fi
+
+      - name: Siapkan Android SDK
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > local.properties
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;34.0.0"
+
+      - name: Build APK
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gradle-8.9/bin/gradle" assembleDebug -PbuildNumber=${{ github.run_number }} --no-daemon --console=plain
+
+      - name: Terbitkan APK
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          N="${{ github.run_number }}"
+          TAG="build-$N"
+          APK="omnivision-core-build$N.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          gh release create "$TAG" "$APK" --title "Build $N" --notes "APK debug OMNIVISION CORE build $N."
+          {
+            echo "### APK siap diunduh (build $N)"
+            echo "https://github.com/${{ github.repository }}/releases/download/$TAG/$APK"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Simpan 5 rilis terakhir saja.
+          gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | while read -r t; do
+            gh release delete "$t" --cleanup-tag --yes || true
+          done
